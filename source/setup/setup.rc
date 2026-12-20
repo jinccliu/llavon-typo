@@ -1,0 +1,28 @@
+#include <windows.h>
+#include "version.h"
+
+1 RT_MANIFEST "setup.manifest"
+PAYLOAD RCDATA "payload.bin"
+
+1 VERSIONINFO
+FILEVERSION SETUP_VERSION_NUMBER
+PRODUCTVERSION SETUP_VERSION_NUMBER
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040404B0"
+        BEGIN
+            VALUE "FileDescription", L"拉風糾錯版（非官方）安裝程式"
+            VALUE "FileVersion", SETUP_VERSION_STRING
+            VALUE "ProductName", L"拉風糾錯版（非官方）"
+            VALUE "ProductVersion", SETUP_VERSION_STRING
+            VALUE "OriginalFilename", "llavon-typo-setup.exe"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0404, 1200
+    END
+END

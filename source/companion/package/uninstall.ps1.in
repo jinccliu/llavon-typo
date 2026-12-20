@@ -1,0 +1,33 @@
+# 移除拉風糾錯版。官方的拉風輸入法會留著。
+param(
+    [string]$UserSid = '',
+    [string]$App = "$env:ProgramFiles\Llavon Typo",
+    [string]$Ime = "$env:ProgramFiles\Llavon Typo IME",
+    [string]$Startup = [Environment]::GetFolderPath('CommonStartup'),
+    [string]$TestRoot = ''
+)
+@COMMON@
+$failed = $false
+if (-not $TestRoot) {
+    # 從目前帳號的輸入法清單移除，和官方的解除安裝一樣。
+    try {
+        Add-Type -Namespace LlavonTypo -Name Input -MemberDefinition '[DllImport("input.dll", CharSet=CharSet.Unicode)] public static extern bool InstallLayoutOrTip(string tip, uint flags);'
+        [void][LlavonTypo.Input]::InstallLayoutOrTip("0404:$self$selfProfile", 1)
+    } catch { }
+}
+foreach ($arch in $arches) {
+    $live = Get-Server $arch $self
+    if (-not $live) { Write-Host "$($names[$arch])輸入法：沒有登錄，略過。"; continue }
+    # 已安裝的檔案可能壞了或不見了；取消登錄不需要是同一個檔案。
+    $dll = @("$here\$arch\$dllName", $live) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    try { if (-not $dll) { throw '找不到 DLL' }; Unregister-Dll $arch $dll; Write-Host "$($names[$arch])輸入法：已取消登錄。" -ForegroundColor Green }
+    catch { $failed = $true; Write-Host "$_" -ForegroundColor Red }
+}
+$shortcut = Join-Path $Startup '拉風近音糾錯.lnk'
+if (Test-Path -LiteralPath $shortcut) { Remove-Item -LiteralPath $shortcut -Force; Write-Host '登入時自動啟動：已取消。' -ForegroundColor Green }
+Stop-Companion
+Restore-Official
+if ($failed) { Stop-Here '輸入法沒有完全移除，所以保留了檔案。請把上面的訊息貼到 https://github.com/jinccliu/llavon-typo/issues' }
+@($App, $Ime) + @(Get-ChildItem -LiteralPath (Split-Path $App) -Directory -Filter "$(Split-Path $App -Leaf).old-*" | ForEach-Object FullName) | ForEach-Object { Remove-Folder $_ }
+if (Test-Path -LiteralPath $userKey) { Remove-Item -LiteralPath $userKey -Recurse -Force }
+Write-Host '完成。請登出 Windows 再登入。官方的拉風輸入法還在，按 Windows 鍵 + 空白鍵就能選。' -ForegroundColor Green

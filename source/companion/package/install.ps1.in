@@ -1,0 +1,107 @@
+# 拉風糾錯版：和官方的拉風輸入法並排安裝，不修改官方的檔案。
+param(
+    [string]$UserSid = '',
+    [string]$App = "$env:ProgramFiles\Llavon Typo",
+    [string]$Ime = "$env:ProgramFiles\Llavon Typo IME",
+    [string]$Startup = [Environment]::GetFolderPath('CommonStartup'),
+    [string]$TestRoot = ''
+)
+@COMMON@
+$appFiles = @{
+@FILES@
+}
+# 先全部檢查，有一項不對就完全不動。
+foreach ($arch in $arches) {
+    if (-not (Test-Path -LiteralPath "$here\$arch\$dllName") -or (Get-Sha "$here\$arch\$dllName") -ne $want[$arch]) { Stop-Here "$arch\${dllName}：安裝檔缺少或內容不對，已停止，沒有修改。" }
+}
+foreach ($f in $appFiles.Keys) {
+    if (-not (Test-Path -LiteralPath "$here\app\$f") -or (Get-Sha "$here\app\$f") -ne $appFiles[$f]) { Stop-Here "app\${f}：安裝檔缺少或內容不對，已停止，沒有修改。" }
+}
+$officialDll = Get-Server x64 $official
+$officialRoot = if ($officialDll) { Split-Path (Split-Path $officialDll) }
+if (-not $officialRoot -or -not (Test-Path -LiteralPath "$officialRoot\bin\llavon-ime-service.exe")) { Stop-Here '找不到拉風輸入法。請先安裝官方的拉風，再執行一次。沒有做任何修改。' }
+foreach ($f in 'bopomofo_char.json', 'tokenizer-v2.json') {
+    if (-not (Test-Path -LiteralPath "$officialRoot\tables\$f")) { Stop-Here '這一版拉風太舊（需要 build 272 以後）。請先更新拉風，再執行一次。沒有做任何修改。' }
+}
+$stamp = Get-Date -Format yyyyMMddHHmmss
+$shortcut = Join-Path $Startup '拉風近音糾錯.lnk'; $hadShortcut = Test-Path -LiteralPath $shortcut
+# 每一版 DLL 放自己的資料夾，更新時不必動到使用中的檔案。
+$version = $want.x64.Substring(0, 12) + $want.x86.Substring(0, 4); $target = "$Ime\$version"
+$before = @{}; foreach ($arch in $arches) { $before[$arch] = Get-Server $arch $self }
+$quietShiftBefore = (Test-Path -LiteralPath $officialDll) -and (Get-Sha $officialDll) -in $quietShift
+$oldApp = $null; $newApp = $false; $newTarget = $false; $registered = @(); $temporary = @()
+try {
+    if (@($arches | Where-Object { -not (Test-Path -LiteralPath "$target\$_\$dllName") -or (Get-Sha "$target\$_\$dllName") -ne $want[$_] }).Count) {
+        # 同一版的資料夾已經在但內容壞了，可能還在使用，所以另外放。
+        if (Test-Path -LiteralPath $target) { $target = "$target-$stamp" }
+        $newTarget = $true
+        foreach ($arch in $arches) {
+            New-Item -ItemType Directory -Path "$target\$arch" -Force | Out-Null
+            Copy-Item -LiteralPath "$here\$arch\$dllName" -Destination "$target\$arch\$dllName"
+            # 下載來的檔案會連「來自網際網路」的標記一起複製。內容接著就核對。
+            Unblock-File -LiteralPath "$target\$arch\$dllName"
+            $stream = [IO.File]::Open("$target\$arch\$dllName", 'Open', 'ReadWrite', 'Read'); try { $stream.Flush($true) } finally { $stream.Close() }
+            if ((Get-Sha "$target\$arch\$dllName") -ne $want[$arch]) { throw "$arch\${dllName}：複製後內容不符" }
+        }
+    }
+    Stop-Companion
+    if (Test-Path -LiteralPath $App) { $oldApp = "$App.old-$stamp"; Move-Item -LiteralPath $App -Destination $oldApp }
+    $newApp = $true
+    New-Item -ItemType Directory -Path $App | Out-Null
+    foreach ($f in $appFiles.Keys) {
+        Copy-Item -LiteralPath "$here\app\$f" -Destination "$App\$f"
+        Unblock-File -LiteralPath "$App\$f"
+        if ((Get-Sha "$App\$f") -ne $appFiles[$f]) { throw "${f}：複製後內容不符" }
+    }
+    Write-Host "糾錯程式：已放到 $App" -ForegroundColor Green
+    foreach ($arch in $arches) { $registered += $arch; Register-Dll $arch "$target\$arch\$dllName" }
+    Write-Host '輸入法「拉風糾錯版（非官方）」：已登錄。' -ForegroundColor Green
+    # 在非中文系統地區設定下，這個元件存不了中文檔名，所以先用英文檔名存，再改名。
+    $plain = Join-Path $Startup "Llavon Typo.$stamp.lnk"; $temporary += $plain
+    $link = (New-Object -ComObject WScript.Shell).CreateShortcut($plain)
+    $link.TargetPath = "$App\llavon-typo.exe"; $link.WorkingDirectory = $App; $link.Description = 'Llavon IME typo suggestions'
+    $link.Save()
+    Move-Item -LiteralPath $plain -Destination $shortcut -Force
+    Write-Host '登入時自動啟動：已設定。' -ForegroundColor Green
+} catch {
+    Write-Host "失敗：$_" -ForegroundColor Red
+    # 每一步各自處理：一步還原不了，其他的照樣要還原。
+    $script:clean = $true
+    function Undo($what, [scriptblock]$step) { try { & $step } catch { $script:clean = $false; Write-Host "還原失敗，${what}。$_" -ForegroundColor Red } }
+    foreach ($arch in $registered) {
+        Undo "$($names[$arch])輸入法的登錄" {
+            if ($before[$arch] -and (Test-Path -LiteralPath $before[$arch])) { Register-Dll $arch $before[$arch] } else { Unregister-Dll $arch "$here\$arch\$dllName" }
+        }
+    }
+    foreach ($f in $temporary) { Undo "可以自己刪除 $f" { if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force } } }
+    if ($newTarget) { Undo "可以自己刪除 $target" { Remove-Folder $target; if ((Test-Path -LiteralPath $Ime) -and -not @(Get-ChildItem -LiteralPath $Ime -Force).Count) { Remove-Item -LiteralPath $Ime -Force } } }
+    Undo "可以自己刪除 $App" { if ($newApp -and (Test-Path -LiteralPath $App)) { Remove-Item -LiteralPath $App -Recurse -Force } }
+    Undo "請把 $oldApp 改名為 $App" {
+        if ($oldApp -and (Test-Path -LiteralPath $oldApp)) {
+            # 不然會搬進那個資料夾裡面。
+            if (Test-Path -LiteralPath $App) { throw "請先刪除 $App" }
+            Move-Item -LiteralPath $oldApp -Destination $App
+        }
+    }
+    Undo "可以自己刪除 $shortcut" { if (-not $hadShortcut -and (Test-Path -LiteralPath $shortcut)) { Remove-Item -LiteralPath $shortcut -Force } }
+    if ($script:clean) { Write-Host '已還原成原本的狀態。官方的拉風沒有被動到。' } else { Write-Host '有項目沒有還原，請照上面的說明處理。官方的拉風沒有被動到。' -ForegroundColor Red }
+    if ($oldApp) { Write-Host '原本的糾錯程式如果正在執行，已經結束，下次登入時會再啟動。' }
+    exit 1
+}
+# 以前換掉官方 DLL 的做法，到這裡就不需要了。左 Shift 的習慣照舊。
+if ($quietShiftBefore) {
+    try {
+        if (-not (Test-Path -LiteralPath $userKey)) { New-Item -Path $userKey -Force | Out-Null }
+        if ($null -eq (Get-Item -LiteralPath $userKey).GetValue('LeftShiftKeepsMode')) { New-ItemProperty -LiteralPath $userKey -Name LeftShiftKeepsMode -Value 1 -PropertyType DWord | Out-Null }
+        # 搜尋框和市集的 App 也會載入輸入法，但要有這個權限才讀得到設定。
+        $access = (Get-Item -LiteralPath $userKey).GetAccessControl('Access')
+        foreach ($sid in 'S-1-15-2-1', 'S-1-15-2-2') { $access.AddAccessRule((New-Object Security.AccessControl.RegistryAccessRule((New-Object Security.Principal.SecurityIdentifier $sid), 'ReadKey', 'ContainerInherit', 'None', 'Allow'))) }
+        Set-Acl -LiteralPath $userKey -AclObject $access
+        Write-Host '左 Shift：照你原本的習慣，不切換中英。' -ForegroundColor Green
+    } catch { Write-Host "左 Shift 的設定沒有存成功，可以在右下角圖示的選單裡勾選。$_" -ForegroundColor Yellow }
+}
+Restore-Official
+# 以前的版本。
+Get-ChildItem -LiteralPath (Split-Path $App) -Directory -Filter "$(Split-Path $App -Leaf).old-*" | ForEach-Object { Remove-Folder $_.FullName }
+Get-ChildItem -LiteralPath $Ime -Directory | Where-Object { $_.FullName -ne $target } | ForEach-Object { Remove-Folder $_.FullName }
+Write-Host '完成。請登出 Windows 再登入，然後按 Windows 鍵 + 空白鍵，選「拉風糾錯版（非官方）」。' -ForegroundColor Green

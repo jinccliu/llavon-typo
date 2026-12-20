@@ -1,0 +1,6 @@
+# Made by deps.bat and fe.bat, or fetched as README.md says
+source/dl/
+source/ime_typo/
+source/build/*
+!source/build/deps.bat
+!source/build/shim/

@@ -1,0 +1,7 @@
+build/
+*.cfg.txt
+package/t/
+score/cases*.jsonl
+score/results*.jsonl
+__pycache__/
+third/llama/rt/
