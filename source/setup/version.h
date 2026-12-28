@@ -1,8 +1,8 @@
 #pragma once
 
-#define SETUP_VERSION_NUMBER 0, 2, 0, 0
-#define SETUP_VERSION_STRING "0.2.0"
-#define SETUP_VERSION_TEXT L" 0.2.0"
+#define SETUP_VERSION_NUMBER 0, 3, 0, 0
+#define SETUP_VERSION_STRING "0.3.0"
+#define SETUP_VERSION_TEXT L" 0.3.0"
 
 // The tests run the same program without administrator rights, against a fake
 // installation: see test.py.

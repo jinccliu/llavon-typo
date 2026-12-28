@@ -21,6 +21,7 @@ enum class Similarity : std::uint8_t {
     Sound,  // commonly confused sounds (zh/z, n/ng, n/l, f/h ...)
     Key,    // a neighbouring key was hit
     Slip,   // a symbol is missing or one too many
+    Same,   // typed right, but another character of that reading was meant
 };
 
 struct Similar {
@@ -36,7 +37,8 @@ struct Hypothesis {
     // The whole composition converted again with that reading.
     std::vector<char32_t> text;
     // log P(a character of the new reading) - log P(one of the typed reading)
-    // at that position when the model is not told the syllable.
+    // at that position when the model is not told the syllable. For
+    // Similarity::Same log P(new character) - log P(shown one) when it is.
     float mask_margin = 0;
     // log P(new text) - log P(shown text) as plain text after the context.
     float text_margin = 0;
@@ -61,6 +63,7 @@ struct EngineOptions {
     int cpu_threads = 8;
     int hypotheses = 4;
     int slips = 2;                   // the same for Similarity::Slip, which has its own places
+    int same = 5;                    // and for Similarity::Same
     int maximum_checked = 24;        // syllables hypothesised, counted from the end
     int maximum_context_tokens = 512;
 };
@@ -70,6 +73,9 @@ struct Thresholds {
     float margin = 6.0f;
     // Added for Similarity::Slip, which counts as a rarer mistake.
     float slip_extra = 2.0f;
+    // Instead of margin for Similarity::Same: nothing was typed wrong, so the
+    // text alone has to say less. See also same_extra() in typo_engine.cpp.
+    float same = 2.5f;
     // Added for the last `tail` positions, whose right context is still missing.
     float tail_extra = 0.0f;
     int tail = 0;

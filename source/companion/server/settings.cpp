@@ -30,11 +30,11 @@ bool same(std::string_view left, std::string_view right) {
 Thresholds thresholds(Sensitivity sensitivity) noexcept {
     // The only place with these numbers.
     switch (sensitivity) {
-        case Sensitivity::Careful: return {.margin = 8.0f, .slip_extra = 2.0f, .tail_extra = 0.0f, .tail = 0};
-        case Sensitivity::Eager: return {.margin = 4.5f, .slip_extra = 2.0f, .tail_extra = 0.0f, .tail = 0};
+        case Sensitivity::Careful: return {.margin = 8.0f, .slip_extra = 2.0f, .same = 4.0f, .tail_extra = 0.0f, .tail = 0};
+        case Sensitivity::Eager: return {.margin = 4.5f, .slip_extra = 2.0f, .same = 2.0f, .tail_extra = 0.0f, .tail = 0};
         case Sensitivity::Normal: break;
     }
-    return {.margin = 6.0f, .slip_extra = 2.0f, .tail_extra = 0.0f, .tail = 0};
+    return {.margin = 6.0f, .slip_extra = 2.0f, .same = 2.5f, .tail_extra = 0.0f, .tail = 0};
 }
 
 Settings parse_settings(std::string_view text) {

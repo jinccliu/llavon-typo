@@ -46,6 +46,7 @@ struct Conversion {
     const Reading* reading = nullptr;  // and how
     std::vector<int> characters;       // an output token per unit; unused for fixed text
     std::size_t verified = 0;          // units before this are what the model wants
+    bool pinned = false;               // the changed unit keeps its character
     bool finished = false;
 
     const Reading* reading_of(const std::vector<Unit>& units, std::size_t unit) const {
@@ -66,10 +67,27 @@ struct Override {
 
 struct Candidate {
     std::size_t unit = 0;
-    std::size_t neighbour = 0;
+    std::size_t neighbour = 0;  // none for another character of the same reading
     int character = 0;
     float margin = 0;
 };
+
+// Added to Thresholds::same for one character instead of another. Much of what
+// the model learnt from has 的 where 地 or 得 belongs, so it is less sure of
+// these than of others. All margins of such a pair are shifted, also those of
+// the sentences where 的 is right, which stay below -0.7 with few exceptions.
+float same_extra(char32_t shown, char32_t meant) {
+    struct Pair {
+        char32_t shown;
+        char32_t meant;
+        float extra;
+    };
+    static constexpr Pair pairs[] = {{U'的', U'地', -3.0f}, {U'的', U'得', -3.0f}, {U'在', U'再', -1.5f}};
+    for (const auto& pair : pairs) {
+        if (pair.shown == shown && pair.meant == meant) return pair.extra;
+    }
+    return 0;
+}
 
 PaddingEntry fixed_entry(char32_t character) {
     return {true, valid_scalar(character) ? character : U'\uFFFD', {}};
@@ -120,7 +138,8 @@ struct Engine::Impl {
           readings(options.tables, tokenizer),
           output{tokenizer.output_range().first, tokenizer.output_range().count},
           runner(options, tokenizer.vocabulary_size(), output,
-                 static_cast<std::size_t>(std::max(options.maximum_checked, options.hypotheses + options.slips + 1))) {}
+                 static_cast<std::size_t>(std::max(options.maximum_checked + 1,
+                                                   options.hypotheses + options.slips + options.same + 1))) {}
 
     static EngineOptions sanitised(EngineOptions options) {
         if (!std::filesystem::is_directory(options.tables) || !std::filesystem::is_directory(options.libraries))
@@ -128,6 +147,7 @@ struct Engine::Impl {
         options.cpu_threads = std::clamp(options.cpu_threads, 1, 64);
         options.hypotheses = std::clamp(options.hypotheses, 1, 16);
         options.slips = std::clamp(options.slips, 0, 16);
+        options.same = std::clamp(options.same, 0, 16);
         options.maximum_checked = std::clamp(options.maximum_checked, 1, static_cast<int>(maximum_entries));
         options.maximum_context_tokens = std::clamp(options.maximum_context_tokens, 0, 2048);
         return options;
@@ -212,6 +232,20 @@ struct Engine::Impl {
         return row;
     }
 
+    // The other characters that the reading of a unit could have become.
+    void add_same(std::vector<Candidate>& candidates, std::size_t unit, const Unit& what,
+                  std::span<const float> logits) const {
+        const int shown = what.answer.front();
+        const float value = logit(logits, shown);
+        // Something else chose this character; see Override.
+        if (logit(logits, best_character(logits, *what.reading)) - value > device_noise) return;
+        for (const auto& character : what.reading->characters) {
+            // The table also has symbols, such as ㄘ next to 疵 and 雌.
+            if (character.token == shown || (character.value >= U'\u3105' && character.value <= U'\u3129')) continue;
+            candidates.push_back({unit, none, character.token, logit(logits, character.token) - value});
+        }
+    }
+
     std::vector<Candidate> find_candidates(const std::vector<Unit>& units) {
         std::vector<std::size_t> checked_units;
         for (std::size_t unit = 0; unit < units.size(); ++unit) {
@@ -220,10 +254,11 @@ struct Engine::Impl {
         const auto limit = static_cast<std::size_t>(options.maximum_checked);
         if (checked_units.size() > limit)
             checked_units.erase(checked_units.begin(), checked_units.end() - static_cast<std::ptrdiff_t>(limit));
+        const auto spoken = checked_units;
         std::erase_if(checked_units, [&](std::size_t unit) { return units[unit].reading->neighbours.empty(); });
 
         std::vector<Row> rows;
-        rows.reserve(checked_units.size());
+        rows.reserve(checked_units.size() + 1);
         for (const auto checked_unit : checked_units) {
             auto row = prompt(units, checked_unit, mask_token);
             for (std::size_t unit = 0; unit < checked_unit; ++unit)
@@ -231,8 +266,26 @@ struct Engine::Impl {
             row.outputs = {row.tokens.size() - 1};
             rows.push_back(std::move(row));
         }
+        // What is shown, for the other characters of each reading.
+        if (options.same > 0) {
+            auto row = prompt(units, none, 0);
+            for (std::size_t unit = 0, next = 0; unit < units.size(); ++unit) {
+                if (next < spoken.size() && spoken[next] == unit) {
+                    row.outputs.push_back(row.tokens.size() - 1);
+                    ++next;
+                }
+                row.tokens.insert(row.tokens.end(), units[unit].answer.begin(), units[unit].answer.end());
+            }
+            row.tokens.resize(row.outputs.back() + 1);
+            rows.push_back(std::move(row));
+        }
         std::vector<Candidate> candidates;
-        runner.run(rows, [&](std::size_t row, std::size_t, std::span<const float> logits) {
+        std::vector<Candidate> same;
+        runner.run(rows, [&](std::size_t row, std::size_t index, std::span<const float> logits) {
+            if (row == checked_units.size()) {
+                add_same(same, spoken[index], units[spoken[index]], logits);
+                return;
+            }
             const auto& reading = *units[checked_units[row]].reading;
             const double typed = log_probability(logits, reading);
             for (std::size_t neighbour = 0; neighbour < reading.neighbours.size(); ++neighbour) {
@@ -253,6 +306,9 @@ struct Engine::Impl {
             const auto kind = units[candidate.unit].reading->similar[candidate.neighbour].kind;
             if ((kind == Similarity::Slip ? slips : others)-- > 0) chosen.push_back(candidate);
         }
+        std::ranges::stable_sort(same, std::ranges::greater{}, &Candidate::margin);
+        same.resize(std::min(same.size(), static_cast<std::size_t>(options.same)));
+        chosen.insert(chosen.end(), same.begin(), same.end());
         return chosen;
     }
 
@@ -299,6 +355,7 @@ struct Engine::Impl {
                 auto& conversion = *converted[row];
                 if (!conversion.finished) return;  // predicted from a wrong character
                 const auto unit = predicted[row][index];
+                if (conversion.pinned && unit == conversion.changed) return;
                 const int character = best_character(logits, *conversion.reading_of(units, unit));
                 if (character == conversion.characters[unit]) return;
                 if (overrides) {
@@ -387,7 +444,9 @@ struct Engine::Impl {
         for (const auto& candidate : candidates) {
             auto conversion = conversions.front();
             conversion.changed = candidate.unit;
-            conversion.reading = units[candidate.unit].reading->neighbours[candidate.neighbour];
+            conversion.pinned = candidate.neighbour == none;
+            conversion.reading = conversion.pinned ? units[candidate.unit].reading
+                                                   : units[candidate.unit].reading->neighbours[candidate.neighbour];
             conversion.characters[candidate.unit] = candidate.character;
             conversions.push_back(std::move(conversion));
         }
@@ -403,11 +462,16 @@ struct Engine::Impl {
         for (std::size_t index = 0; index < candidates.size(); ++index) {
             const auto& candidate = candidates[index];
             const auto& conversion = conversions[index + 1];
-            const auto& similar = units[candidate.unit].reading->similar[candidate.neighbour];
             Hypothesis hypothesis;
             hypothesis.index = static_cast<std::uint32_t>(units[candidate.unit].entry);
-            hypothesis.reading = similar.reading;
-            hypothesis.kind = similar.kind;
+            if (conversion.pinned) {
+                hypothesis.reading = conversion.reading->text;
+                hypothesis.kind = Similarity::Same;
+            } else {
+                const auto& similar = units[candidate.unit].reading->similar[candidate.neighbour];
+                hypothesis.reading = similar.reading;
+                hypothesis.kind = similar.kind;
+            }
             for (const auto& entry : entries) hypothesis.text.push_back(entry.shown);
             for (std::size_t unit = 0; unit < units.size(); ++unit) {
                 if (!units[unit].reading || conversion.characters[unit] == units[unit].answer.front()) continue;
@@ -505,16 +569,25 @@ std::vector<Hypothesis> Engine::analyse(const std::u16string& context, const std
 std::optional<Suggestion> Engine::decide(const std::vector<Hypothesis>& hypotheses, const std::vector<Entry>& entries,
                                          const Thresholds& thresholds) {
     const Hypothesis* best = nullptr;
+    float best_spare = 0;
     for (const auto& hypothesis : hypotheses) {
         if (hypothesis.index >= entries.size() || hypothesis.text.size() != entries.size()) continue;
         // Another reading of the same character can only have changed
         // something else, which would be a puzzling thing to suggest.
         if (hypothesis.text[hypothesis.index] == entries[hypothesis.index].shown) continue;
         const auto after = static_cast<std::int64_t>(entries.size()) - hypothesis.index - 1;
-        const float required = thresholds.margin + (after < thresholds.tail ? thresholds.tail_extra : 0.0f) +
-                               (hypothesis.kind == Similarity::Slip ? thresholds.slip_extra : 0.0f);
-        if (!(hypothesis.text_margin >= required) || (best && hypothesis.text_margin <= best->text_margin)) continue;
+        const bool same = hypothesis.kind == Similarity::Same;
+        const float usual =
+            same ? thresholds.same + same_extra(entries[hypothesis.index].shown, hypothesis.text[hypothesis.index])
+                 : thresholds.margin;
+        const float extra = (after < thresholds.tail ? thresholds.tail_extra : 0.0f) +
+                            (hypothesis.kind == Similarity::Slip ? thresholds.slip_extra : 0.0f);
+        // The clearest case wins. Mistyped or not is asked differently, so
+        // the margins do not compare; what is asked on top does not count.
+        const float spare = hypothesis.text_margin - usual;
+        if (!(spare >= extra) || (best && spare <= best_spare)) continue;
         best = &hypothesis;
+        best_spare = spare;
     }
     if (!best) return std::nullopt;
     Suggestion suggestion{best->index, best->reading, best->text[best->index], best->text, best->text_margin};

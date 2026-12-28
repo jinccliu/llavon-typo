@@ -377,6 +377,31 @@ void test_decide() {
     expect(index({late}, Thresholds{7.0f}) == 2 && index({late}, Thresholds{7.01f}) == -1, "threshold");
     expect(index({slip}, Thresholds{4.5f, 2.0f}) == 1 && index({slip}, Thresholds{4.6f, 2.0f}) == -1, "a slip needs more");
     expect(index({slip, good}, Thresholds{6.0f, 2.0f}) == 1, "another one takes its place");
+    // Another character of the same reading has a threshold of its own, and
+    // what exceeds its threshold by more wins.
+    const Hypothesis same{2, u"ㄧㄡˇ", Similarity::Same, {U'我', U'妹', U'友'}, -1, 4};
+    const Thresholds usual{.margin = 6.0f, .slip_extra = 2.0f, .same = 3.0f};
+    expect(index({same}, usual) == 2, "another character");
+    expect(index({same}, Thresholds{.margin = 1.0f, .same = 4.1f}) == -1, "another character needs its own margin");
+    expect(index({good, same}, usual) == 2 && index({same, good}, usual) == 2, "the clearest case wins");
+    // A slip only has to reach more; it is not ranked lower for that.
+    auto likely = slip;
+    likely.text_margin = 9;
+    auto unlikely = late;
+    unlikely.text_margin = 8;
+    expect(index({likely, unlikely}, usual) == 1 && index({unlikely, likely}, usual) == 1, "the likelier text wins");
+    expect(index({same, late, good}, Thresholds{.margin = 6.0f, .same = 3.1f}) == 2 &&
+               Engine::decide({same, late}, entries, Thresholds{.margin = 5.0f, .same = 3.1f})->reading == u"ㄧㄡˋ",
+           "a typing mistake can be the clearest case");
+    {
+        const std::vector<Entry> particles{{false, U'慢', u"ㄇㄢˋ"}, {false, U'的', u"ㄉㄜ˙"}, {false, U'走', u"ㄗㄡˇ"}};
+        const Hypothesis adverb{1, u"ㄉㄜ˙", Similarity::Same, {U'慢', U'地', U'走'}, -1, 1};
+        expect(Engine::decide({adverb}, particles, usual).has_value(), "less is asked for 地");
+        auto reversed = particles;
+        reversed[1].shown = U'地';
+        const Hypothesis possessive{1, u"ㄉㄜ˙", Similarity::Same, {U'慢', U'的', U'走'}, -1, 1};
+        expect(!Engine::decide({possessive}, reversed, usual), "but not for 的");
+    }
     auto broken = good;
     broken.text_margin = NAN;
     expect(index({broken}, {}) == -1, "not a number");
@@ -423,6 +448,91 @@ void test_slips(const EngineOptions& options, Engine& plain, const std::vector<G
         const auto suggestion = Engine::decide(engine.analyse(u"", entries), entries, {});
         expect(suggestion && std::u32string(suggestion->text.begin(), suggestion->text.end()) == text, "a missing symbol");
     }
+}
+
+// So do the other characters of the readings as they were typed.
+void test_same(const EngineOptions& options, Engine& plain, const std::vector<Golden>& answers) {
+    auto with = options;
+    with.same = 5;
+    Engine engine(with);
+    double largest = 0;
+    std::size_t other = 0;
+    for (const auto& item : answers) {
+        const auto context = utf8::utf8to16(item.context);
+        const auto entries = make_entries(item.readings, item.shown);
+        auto all = engine.analyse(context, entries);
+        expect(std::ranges::count(all, Similarity::Same, &Hypothesis::kind) <= 5, "places for other characters");
+        for (const auto& hypothesis : all) {
+            if (hypothesis.kind != Similarity::Same) continue;
+            const auto& entry = entries[hypothesis.index];
+            expect(hypothesis.reading == entry.reading && hypothesis.text[hypothesis.index] != entry.shown,
+                   "only the character is another one");
+        }
+        std::erase_if(all, [](const Hypothesis& hypothesis) { return hypothesis.kind == Similarity::Same; });
+        const double difference = largest_difference(all, plain.analyse(context, entries));
+        // Other rows in the batch can tip a near tie.
+        if (std::isinf(difference)) ++other;
+        else largest = std::max(largest, difference);
+    }
+    print("same: the others differ by at most {:.3f}, {} near ties\n", largest, other);
+    expect(tolerance(engine).few(other, 4 * answers.size()), "other characters leave the choice of the others alone");
+    expect(largest <= tolerance(engine).largest, "other characters leave the other hypotheses alone");
+
+    const std::vector<std::u16string> typed{u"ㄅㄠˋ", u"ㄇㄧㄥˊ", u"ㄈㄟˋ", u"ㄩㄥˋ", u"ㄧ ",
+                                            u"ㄌㄩˋ", u"ㄧˇ", u"ㄒㄧㄢˋ", u"ㄐㄧㄣ ", u"ㄓ ", u"ㄈㄨˋ"};
+    std::vector<Entry> entries;
+    for (const auto& reading : typed) entries.push_back({false, 0, reading});
+    engine.convert(u"", entries);
+    std::u32string shown;
+    for (const auto& entry : entries) shown.push_back(entry.shown);
+    expect(shown == U"報名費用依律以現金支付", "the input method still gets this one wrong");
+    const auto suggestion = Engine::decide(engine.analyse(u"", entries), entries, {});
+    expect(suggestion && suggestion->index == 4 && suggestion->reading == u"ㄧ " &&
+               std::u32string(suggestion->text.begin(), suggestion->text.end()) == U"報名費用一律以現金支付",
+           "the other character");
+
+    // A symbol of its own is no character that could have been meant.
+    for (const auto* context : {u"", u"晚餐吃什麼？"}) {
+        std::vector<Entry> tasty{{false, 0, u"ㄏㄠˇ"}, {false, 0, u"ㄘ "}};
+        engine.convert(context, tasty);
+        const auto found = engine.analyse(context, tasty);
+        for (const auto& hypothesis : found)
+            expect(hypothesis.text[1] < U'\u3105' || hypothesis.text[1] > U'\u3129', "a symbol instead of a character");
+        const auto better = Engine::decide(found, tasty, {});
+        expect(better && better->reading == u"ㄔ " && better->character == U'吃', "好吃");
+    }
+
+    // Next to fixed text, in the longest request and over several batches.
+    const Entry wo{false, U'我', u"ㄨㄛˇ"}, mei{false, U'妹', u"ㄇㄟˋ"}, you{false, U'有', u"ㄧㄡˇ"};
+    const auto characters = [&](const std::u16string& context, const std::vector<Entry>& request) {
+        auto found = engine.analyse(context, request);
+        std::erase_if(found, [](const Hypothesis& hypothesis) { return hypothesis.kind != Similarity::Same; });
+        for (const auto& hypothesis : found) {
+            expect(hypothesis.reading == request[hypothesis.index].reading, "the reading of its own place");
+            for (std::size_t index = 0; index < request.size(); ++index)
+                expect(!request[index].fixed || hypothesis.text[index] == request[index].shown, "fixed text stays");
+        }
+        return found;
+    };
+    const auto single = characters(u"", {{true, U'我', u""}, mei, {true, U'有', u""}, {true, U'錢', u""}});
+    expect(!single.empty() && std::ranges::all_of(single, [](const auto& hypothesis) { return hypothesis.index == 1; }),
+           "another character of the only syllable");
+    std::vector<Entry> longest;
+    while (longest.size() < maximum_entries) longest.insert(longest.end(), {wo, mei, you, {false, U'錢', u"ㄑㄧㄢˊ"}});
+    std::vector<Entry> bytes(maximum_entries - 24, Entry{true, U'\U0002F9F4', u""});
+    for (std::size_t index = 0; index < bytes.size(); ++index) bytes[index].shown += static_cast<char32_t>(index);
+    while (bytes.size() < maximum_entries) bytes.push_back(bytes.size() % 2 ? mei : you);
+    for (const auto& request : {longest, bytes}) {
+        const auto found = characters(std::u16string(2048, u'我'), request);
+        expect(found.size() == 5, "all places for other characters");
+        for (const auto& hypothesis : found)
+            expect(hypothesis.index >= maximum_entries - 24, "only the last syllables get other characters");
+    }
+
+    // Not what the model would show: the user or a name chose it.
+    entries[4].shown = U'伊';
+    for (const auto& hypothesis : engine.analyse(u"", entries))
+        expect(hypothesis.kind != Similarity::Same || hypothesis.index != 4, "a chosen character is left alone");
 }
 
 // The cache is as good as new after something went wrong in the middle.
@@ -606,7 +716,7 @@ int run(const std::vector<std::filesystem::path>& arguments) {
         test_start(options, arguments[3]);
         return failures == 0 ? 0 : 1;
     }
-    if (!mode.starts_with("latency")) options.slips = 0;  // as in the reference answers
+    if (!mode.starts_with("latency")) options.slips = options.same = 0;  // as in the reference answers
     const auto start = Clock::now();
     Engine engine(options);
     print("{} ({}) loaded in {:.0f} ms\n", engine.device().name, engine.device().id, milliseconds_since(start));
@@ -623,6 +733,7 @@ int run(const std::vector<std::filesystem::path>& arguments) {
     test_reference(engine, "golden", load_answers(arguments[3] / "golden.jsonl"), true);
     test_reference(engine, "literals", load_answers(std::filesystem::path(TYPO_TEST_REFERENCE)), false);
     test_slips(options, engine, load_answers(arguments[3] / "golden.jsonl"));
+    test_same(options, engine, load_answers(arguments[3] / "golden.jsonl"));
     test_cache(options, engine);
     test_limits(engine);
     test_failures(options);

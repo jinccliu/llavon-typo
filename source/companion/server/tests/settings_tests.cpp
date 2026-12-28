@@ -46,6 +46,9 @@ void settings_tests() {
     CHECK(thresholds(Sensitivity::Careful).margin > thresholds(Sensitivity::Normal).margin);
     CHECK(thresholds(Sensitivity::Normal).margin > thresholds(Sensitivity::Eager).margin);
     CHECK(thresholds(Sensitivity::Normal).margin == Thresholds{}.margin);
+    CHECK(thresholds(Sensitivity::Careful).same > thresholds(Sensitivity::Normal).same);
+    CHECK(thresholds(Sensitivity::Normal).same > thresholds(Sensitivity::Eager).same);
+    CHECK(thresholds(Sensitivity::Normal).same == Thresholds{}.same);
 
     section("log: bounded and line by line");
     Log log(directory.path);

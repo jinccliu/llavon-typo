@@ -18,11 +18,11 @@ BEGIN
     BEGIN
         BLOCK "040404B0"
         BEGIN
-            VALUE "FileDescription", "近音糾錯（Llavon 輸入法附加程式）"
+            VALUE "FileDescription", "近音糾錯（拉風糾錯版，非官方）"
             VALUE "FileVersion", TYPO_VERSION_STRING
             VALUE "InternalName", "llavon-typo"
             VALUE "OriginalFilename", "llavon-typo.exe"
-            VALUE "ProductName", "Llavon Typo"
+            VALUE "ProductName", "拉風糾錯版（非官方）"
             VALUE "ProductVersion", TYPO_VERSION_STRING
         END
     END

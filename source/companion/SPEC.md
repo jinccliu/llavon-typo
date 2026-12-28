@@ -51,6 +51,8 @@ Verify: vocabulary size equals the tokenizer's, finite logits.
 
 ADDED after measuring: Similarity::Slip, a reading with one symbol more or less (S/tf/data/slips.json), with its own places (`slips`, 2) beside `hypotheses` and a higher threshold (`slip_extra`). Measured on S/tf/score (18088 cases): normal 6.0/+2.0, careful 8.0/+2.0, eager 4.5/+2.0.
 
+ADDED in 0.3: Similarity::Same, typed right but converted to another character of the reading. The input method chooses from left to right and never sees what follows; the text stage does. The shown composition is one more row of the mask stage; its logits give log P(other character) - log P(shown one) for every character of every checkable reading. The best `same` (5) of all slots become hypotheses with places of their own. Their conversion keeps that character (`pinned`) and converts the rest again. No such hypothesis for a slot where the model wants another character than the shown one by more than device_noise: something else chose it. `decide` asks for `same` instead of `margin`, plus same_extra() for the pairs 的→地, 的→得 (-3.0) and 在→再 (-1.5), and takes the hypothesis with the largest text_margin - margin (Same: text_margin - what is asked of it); slip_extra and tail_extra have to be reached but do not lower the rank. Bopomofo symbols, which the table lists among the characters of some readings, are never suggested. Normal 2.5, careful 4.0, eager 2.0.
+
 similar(r), apart from slips: exactly the relation in S/tf/data/similar.json (there the first tone is unmarked; in C++ it is a trailing space). Build it from rules (see neigh() in base.py), not from that file.
 Table keys: look at S/ime_typo/ime-core/table/bopomofo_char.json and tokenizer-v2.json; characters of a reading that the tokenizer has no output token for are skipped.
 
@@ -75,7 +77,7 @@ CompositionHost additionally derives from HintView (defaults keep old hosts comp
 
 *When*: after a conversion (or a held-back one, once the list closes) leaves the composition settled, its preceding text is known, no candidate list is open, suggestions_allowed() is true, and this buffer revision has not been checked. At most one check is outstanding; `cancel()` on every user edit.
 
-*A result* counts only if it answers the current check, nothing was edited since, no candidate list is open, index/size match and the entry is not fixed and its reading differs. Then, inside run_edit and after checking all that again, build the hint and call show_hint(); only if it returns true does the hint become live. The same (entry, reading) is offered at most twice.
+*A result* counts only if it answers the current check, nothing was edited since, no candidate list is open, index/size match and the entry is not fixed and its reading or character differs. Then, inside run_edit and after checking all that again, build the hint and call show_hint(); only if it returns true does the hint become live. The same (entry, reading) is offered at most twice.
 
 *Hint text*: the changed span (smallest range covering all positions that differ; widened by one to the right, else left, when it is a single position and there is another) as `舊 → 新　Tab` (U+2192 with a normal space on each side, U+3000 before Tab). When the span is longer than 6 positions use the suggested position and one neighbour on each side. The hint is a promise: Tab gives exactly the announced text inside the span and changes nothing outside it. A suggestion whose changed neighbour is not a character of that neighbour's reading gives no hint.
 

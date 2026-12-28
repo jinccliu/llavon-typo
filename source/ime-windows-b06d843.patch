@@ -135,7 +135,7 @@ index 6ff798e..434f974 100644
      target_compile_features(frontend-dll-load-tests PRIVATE cxx_std_23)
      target_compile_definitions(frontend-dll-load-tests PRIVATE
 diff --git a/frontend/src/core/bopomofo.hpp b/frontend/src/core/bopomofo.hpp
-index f9330c2..0a895c6 100644
+index f9330c2..cf16f06 100644
 --- a/frontend/src/core/bopomofo.hpp
 +++ b/frontend/src/core/bopomofo.hpp
 @@ -13,6 +13,7 @@
@@ -156,8 +156,14 @@ index f9330c2..0a895c6 100644
  
          if (const auto mapping_file = first_existing_file(candidates)) {
              return *mapping_file;
-@@ -249,6 +253,9 @@ struct BopomofoPos {
+@@ -247,8 +251,15 @@ struct BopomofoPos {
+     bool manually_selected = false;
+     bool compositable = false;
      bool invalid = false;
++    // While a reading that does not exist is being corrected: the places typed
++    // since then, and the last one of them.
++    std::uint8_t retyped = 0;
++    std::uint8_t last_retyped = 0;
      // Set when a backend conversion (not the local table) produced the output.
      bool model_converted = false;
 +    // The user took a suggestion for this entry or took one back, so it is
@@ -166,7 +172,113 @@ index f9330c2..0a895c6 100644
      // Stable within a composition; a conversion result finds its entry by id.
      std::uint64_t id = 0;
      // Bumped on every user edit of this entry, so results for an older
-@@ -429,6 +436,7 @@ public:
+@@ -261,34 +272,48 @@ struct BopomofoPos {
+     // TODO temp
+     std::optional<std::vector<char32_t>> predicted_candidate;
+     bool operator==(const BopomofoPos&) const = default;
++    // The places of a reading, as bits in typing order.
++    static constexpr std::uint8_t initial_place = 1, medial_place = 2, final_place = 4;
++
++    // A symbol takes its place in the reading. A tone completes the reading;
++    // when there is no such reading, it stays and can be corrected symbol by
++    // symbol, or typed anew.
+     bool accept(char16_t c) {
+-        if (is_compositable() || invalid) {
++        if (is_compositable()) {
+             return false;
+         }
+         if (Bopomofo::initial.contains(c)) {
++            retype(initial_place);
+             initial = c;
+         } else if (Bopomofo::medial.contains(c)) {
++            retype(medial_place);
+             medial = c;
+         } else if (Bopomofo::final.contains(c)) {
++            retype(final_place);
+             final = c;
+         } else if (Bopomofo::tone.contains(c)) {
+             tone = c;
+-            std::vector<char32_t>* candi = HanziMapEngine::instance().lookup_all(to_bopomofo_string());
+-            if (const auto literal = single_reading_literal(); literal &&
+-                (candi == nullptr || std::ranges::none_of(*candi, [literal](char32_t candidate) {
+-                    return candidate != *literal;
+-                }))) {
++            invalid = false;
++            const auto* found = characters();
++            if (!found && retyped) {
++                // Not a correction then: perhaps what was typed since is the
++                // whole syllable.
++                auto anew = *this;
++                anew.keep_only(retyped);
++                found = anew.characters();
++                if (found) keep_only(retyped);
++            }
++            retyped = last_retyped = 0;
++            if (found) {
++                compositable = true;
++                candidates = *found;
++                conversion_pending = true;
++            } else if (const auto literal = single_reading_literal()) {
+                 // Only readings with an actual character candidate need model conversion.
+                 set_chosen_candidate(*literal);
+-                return true;
+-            }
+-            if (candi == nullptr) {
++            } else {
+                 invalid = true;
+-                return true;
+             }
+-            compositable = true;
+-            candidates = *candi;
+-            conversion_pending = true;
+         }
+         return true;
+     }
+@@ -350,6 +375,37 @@ public:
+         if (tone != u' ') reading.push_back(tone);
+         return reading;
+     }
++    // The characters of the current reading. Nothing when there are none
++    // besides the symbol itself.
++    const std::vector<char32_t>* characters() const {
++        const auto* found = HanziMapEngine::instance().lookup_all(to_bopomofo_string());
++        const auto literal = single_reading_literal();
++        if (found && literal && std::ranges::all_of(*found, [&](char32_t character) { return character == *literal; })) {
++            return nullptr;
++        }
++        return found;
++    }
++    void keep_only(std::uint8_t places) {
++        if (!(places & initial_place)) initial = 0;
++        if (!(places & medial_place)) medial = 0;
++        if (!(places & final_place)) final = 0;
++    }
++    // Before a symbol is put in the given place. In a reading that does not
++    // exist, the first one replaces a wrong symbol and the others stay. Going
++    // on to a later place means typing the syllable anew from there: what the
++    // old reading had after the previous symbol is not part of it.
++    void retype(std::uint8_t place) {
++        if (!invalid && !retyped) return;
++        tone = 0;
++        invalid = false;
++        if (last_retyped && place > last_retyped) {
++            const auto until_last = static_cast<std::uint8_t>(last_retyped * 2 - 1);
++            keep_only(until_last);
++            retyped &= until_last;
++        }
++        retyped |= place;
++        last_retyped = place;
++    }
+     void set_chosen_candidate(char32_t ch) {
+         initial = 0;
+         medial = 0;
+@@ -424,11 +480,13 @@ public:
+     bool pop_last_bopomofo() {
+         compositable = false;
+         invalid = false;
++        retyped = last_retyped = 0;
+         chosen = false;
+         predicted = false;
          conversion_pending = false;
          manually_selected = false;
          model_converted = false;
@@ -175,7 +287,7 @@ index f9330c2..0a895c6 100644
          predicted_candidate.reset();
          candidates.clear();
 diff --git a/frontend/src/core/buffer.hpp b/frontend/src/core/buffer.hpp
-index 4c55377..c8d3639 100644
+index 4c55377..ce1e669 100644
 --- a/frontend/src/core/buffer.hpp
 +++ b/frontend/src/core/buffer.hpp
 @@ -8,6 +8,7 @@
@@ -236,7 +348,24 @@ index 4c55377..c8d3639 100644
  public:
      // Changes on every user edit of the content; caret movement and applying
      // a conversion leave it unchanged.
-@@ -319,6 +356,93 @@ public:
+@@ -213,7 +250,6 @@ public:
+         return std::pair{start, display(buffer[idx]).size()};
+     }
+     void add(char16_t ch) {
+-        if (current_invalid()) erase_at_caret();
+         if (caret_on_entry() && buffer[idx].accept(ch)) {
+             edited(buffer[idx]);
+             return;
+@@ -221,6 +257,8 @@ public:
+         insert_after_caret().accept(ch);
+     }
+     void add_chosen_candidate(char32_t ch) {
++        // Other text has no place in a reading that does not exist. Left
++        // behind, the reading would keep the composition from being committed.
+         if (current_invalid()) erase_at_caret();
+         insert_after_caret().set_chosen_candidate(ch);
+     }
+@@ -319,6 +357,96 @@ public:
          ++revision_;
          return true;
      }
@@ -265,7 +394,10 @@ index 4c55377..c8d3639 100644
 +            return std::nullopt;
 +        }
 +        const std::size_t target = suggestion.index;
-+        if (fixed_for_suggestions(buffer[target]) || buffer[target].to_bopomofo_string() == suggestion.reading) {
++        if (fixed_for_suggestions(buffer[target])) return std::nullopt;
++        // Typed right, it has to be another character that was meant.
++        if (buffer[target].to_bopomofo_string() == suggestion.reading &&
++            buffer[target].current32() == suggestion.character) {
 +            return std::nullopt;
 +        }
 +        auto corrected = corrected_syllable(suggestion.reading, suggestion.character);
@@ -1719,6 +1851,232 @@ index 88a6bfa..6604188 100644
      bool full_width_mode_ = false;
      bool shift_space_width_toggle_enabled_ = false;
      std::optional<std::chrono::steady_clock::time_point> key_down_started_at_;
+diff --git a/frontend/tests/engine_worker_tests.cpp b/frontend/tests/engine_worker_tests.cpp
+index dbf0aa9..4cc5d2a 100644
+--- a/frontend/tests/engine_worker_tests.cpp
++++ b/frontend/tests/engine_worker_tests.cpp
+@@ -2,12 +2,17 @@
+ #include "engine/impl/engine.h"
+ #include "core/buffer.hpp"
+ 
++#include <array>
+ #include <atomic>
+ #include <cstdio>
+ #include <deque>
+ #include <mutex>
+ #include <stdexcept>
+ #include <string>
++#include <string_view>
++#include <unordered_set>
++#include <utility>
++#include <vector>
+ 
+ using namespace std::chrono_literals;
+ 
+@@ -455,6 +460,193 @@ void uncomposed_reading_test() {
+     require(buffer.current_invalid() && buffer.has_uncomposed_reading(), "invalid reading allowed commit");
+ }
+ 
++// As typed into an empty composition.
++tsf::BopomofoPos typed_anew(std::u16string_view reading) {
++    tsf::BopomofoPos item;
++    for (const char16_t symbol : reading) item.accept(symbol);
++    return item;
++}
++
++// Whether nothing is left of how the syllable came about.
++bool same_syllable(tsf::BopomofoPos item, const tsf::BopomofoPos& other) {
++    item.id = other.id;
++    item.version = other.version;
++    return item == other;
++}
++
++void require_syllable(std::u16string_view invalid, std::u16string_view keys, std::u16string_view expected) {
++    tsf::CompositionBuffer buffer;
++    type(buffer, invalid);
++    const auto name = utf8::utf16to8(invalid) + " + " + utf8::utf16to8(keys);
++    require(buffer.current_invalid(), (name + ": the reading exists").c_str());
++    type(buffer, keys);
++    const auto& entries = buffer.entries();
++    require(entries.size() == 1 && same_syllable(entries.front(), typed_anew(expected)),
++            (name + ": not " + utf8::utf16to8(expected)).c_str());
++}
++
++void correct_invalid_reading_test() {
++    constexpr std::u16string_view cases[][3] = {
++        // Only the wrong symbol, or the missing one.
++        {u"ㄅㄨㄟˋ", u"ㄉˋ", u"ㄉㄨㄟˋ"},
++        {u"ㄍㄧㄛˋ", u"ㄨˋ", u"ㄍㄨㄛˋ"},
++        {u"ㄅㄧㄤˋ", u"ㄢˋ", u"ㄅㄧㄢˋ"},
++        {u"ㄐㄢˋ", u"ㄧˋ", u"ㄐㄧㄢˋ"},
++        {u"ㄅㄧㄤˋ", u"ㄢ ", u"ㄅㄧㄢ "},
++        {u"ㄅㄧㄤ ", u"ㄢ ", u"ㄅㄧㄢ "},
++        // Only the tone.
++        {u"ㄅㄟˊ", u"ˇ", u"ㄅㄟˇ"},
++        {u"ㄅㄟˊ", u" ", u"ㄅㄟ "},
++        {u"ㄅㄟˊ", u"ˊˇ", u"ㄅㄟˇ"},
++        // Another slip on the way, and two symbols from back to front.
++        {u"ㄅㄨㄟˋ", u"ㄊㄉˋ", u"ㄉㄨㄟˋ"},
++        {u"ㄅㄨㄟˋ", u"ㄆˋㄉˋ", u"ㄉㄨㄟˋ"},
++        {u"ㄍㄨㄢ˙", u"ㄤㄎˋ", u"ㄎㄨㄤˋ"},
++        // Everything again, also when it has fewer symbols.
++        {u"ㄅㄧㄤˋ", u"ㄅㄧㄢˋ", u"ㄅㄧㄢˋ"},
++        {u"ㄅㄧㄤˋ", u"ㄅㄢˋ", u"ㄅㄢˋ"},
++        {u"ㄅㄧㄤˋ", u"ㄅㄤˋ", u"ㄅㄤˋ"},
++        {u"ㄅㄧㄤˋ", u"ㄅㄧˋ", u"ㄅㄧˋ"},
++        {u"ㄅㄧㄤˋ", u"ㄉㄢˋ", u"ㄉㄢˋ"},
++        {u"ㄅㄧㄤˋ", u"ㄉㄧˋ", u"ㄉㄧˋ"},
++        {u"ㄇㄩㄢˋ", u"ㄨㄢˋ", u"ㄨㄢˋ"},
++        {u"ㄅㄜˋ", u"ㄜˋ", u"ㄜˋ"},
++        {u"ㄕㄧˋ", u"ㄕˋ", u"ㄕˋ"},
++        // Or another syllable, unless the two of them make one.
++        {u"ㄅㄧㄤˋ", u"ㄧㄡˇ", u"ㄧㄡˇ"},
++        {u"ㄅㄧㄤˋ", u"ㄕˋ", u"ㄕˋ"},
++        {u"ㄐㄢˇ", u"ㄓˇ", u"ㄓㄢˇ"},
++        // Not a syllable however it is read: all of it stays.
++        {u"ㄅㄧㄤˋ", u"ˋ", u"ㄅㄧㄤˋ"},
++        {u"ㄅㄧㄤˋ", u"ˊ", u"ㄅㄧㄤˊ"},
++        {u"ㄅㄨㄟˋ", u"ㄆˋ", u"ㄆㄨㄟˋ"},
++        {u"ㄅㄨㄟˋ", u"ㄆ ", u"ㄆㄨㄟ "},
++        // A symbol by itself is text, as always.
++        {u"ㄅˋ", u" ", u"ㄅ "},
++    };
++    for (const auto& [invalid, keys, expected] : cases) require_syllable(invalid, keys, expected);
++}
++
++// Every reading, typed with one symbol or the tone wrong, missing or too many
++// so that it does not exist: both ways to correct it have to work.
++void correct_every_reading_test() {
++    const auto choices = [](const std::unordered_set<char16_t>& symbols) {
++        std::vector<std::u16string> all{u""};
++        for (const char16_t symbol : symbols) all.emplace_back(1, symbol);
++        return all;
++    };
++    using Reading = std::array<std::u16string, 4>;
++    const Reading::value_type none;
++    const std::array<std::vector<std::u16string>, 4> places{
++        choices(tsf::Bopomofo::initial), choices(tsf::Bopomofo::medial), choices(tsf::Bopomofo::final),
++        choices(tsf::Bopomofo::tone)};
++    const auto text = [](const Reading& reading) { return reading[0] + reading[1] + reading[2] + reading[3]; };
++
++    std::size_t corrected = 0;
++    for (const auto& initial : places[0]) for (const auto& medial : places[1])
++    for (const auto& final : places[2]) for (const auto& tone : places[3]) {
++        const Reading meant{initial, medial, final, tone};
++        const auto expected = typed_anew(text(meant));
++        if (!expected.is_compositable() || expected.chosen) continue;
++        for (std::size_t place = 0; place < places.size(); ++place) {
++            for (const auto& slip : places[place]) {
++                auto typed = meant;
++                typed[place] = slip;
++                if (!typed_anew(text(typed)).is_invalid()) continue;
++                ++corrected;
++                require_syllable(text(typed), text(meant), text(meant));
++                // There is no key that only takes a symbol away.
++                if (meant[place] == none) continue;
++                require_syllable(text(typed), place == 3 ? tone : meant[place] + tone, text(meant));
++            }
++        }
++    }
++    require(corrected > 10000, "hardly any reading was corrected");
++}
++
++void invalid_reading_edit_test() {
++    tsf::CompositionBuffer buffer;
++    const auto start = [&](std::u16string_view invalid) {
++        buffer.clear();
++        buffer.add_chosen_candidate(U'你');
++        buffer.add_chosen_candidate(U'好');
++        buffer.pre();
++        type(buffer, invalid);
++    };
++    const auto expect = [&](std::u16string_view shown, std::size_t caret,
++                            std::optional<std::pair<std::size_t, std::size_t>> selected, const char* when) {
++        require(buffer.to_string() == shown && buffer.caret_offset() == caret &&
++                    buffer.current_invalid_span() == selected,
++                when);
++    };
++    using Span = std::pair<std::size_t, std::size_t>;
++
++    // Between other text only the syllable changes, and it is no longer
++    // selected once it may become one that exists.
++    start(u"ㄅㄧㄤˋ");
++    expect(u"你ㄅㄧㄤˋ好", 5, Span(1, 4), "the invalid reading is not selected");
++    const auto id = buffer.entries()[1].id;
++    auto revision = buffer.revision();
++    buffer.add(u'ㄢ');
++    expect(u"你ㄅㄧㄢ好", 4, std::nullopt, "the wrong symbol was not replaced in its place");
++    require(buffer.revision() > revision && buffer.has_uncomposed_reading() && !buffer.current_compositable(),
++            "a corrected symbol completed the syllable");
++    buffer.add(u'ㄟ');
++    buffer.add(u'ˊ');
++    expect(u"你ㄅㄧㄟˊ好", 5, Span(1, 4), "a reading that is still invalid is not selected");
++    revision = buffer.revision();
++    buffer.add(u'ˇ');
++    expect(u"你ㄅㄧㄟˇ好", 5, Span(1, 4), "another tone was not shown");
++    require(buffer.revision() > revision && buffer.entries().size() == 3 && buffer.entries()[1].id == id,
++            "correcting a syllable replaced its entry");
++    type(buffer, u"ㄢˋ");
++    require(!buffer.has_uncomposed_reading() && buffer.conversion_snapshot().has_value() &&
++                same_syllable(buffer.entries()[1], typed_anew(u"ㄅㄧㄢˋ")),
++            "the corrected sentence cannot be converted");
++    type(buffer, u"ㄅㄢˋ");
++    require(buffer.entries().size() == 4 && buffer.entries()[2].to_bopomofo_string() == u"ㄅㄢˋ",
++            "the syllable after a corrected one did not start anew");
++
++    // Backspace takes the tone away first. What is left is an ordinary
++    // unfinished reading, also in the middle of a correction.
++    start(u"ㄅㄧㄤˋ");
++    require(buffer.remove_last(), "Backspace did nothing");
++    expect(u"你ㄅㄧㄤ好", 4, std::nullopt, "Backspace did not take back the tone alone");
++    type(buffer, u"ㄢˋ");
++    require(same_syllable(buffer.entries()[1], typed_anew(u"ㄅㄧㄢˋ")), "no correction after Backspace");
++    start(u"ㄅㄧㄤˋ");
++    buffer.add(u'ㄉ');
++    require(buffer.remove_last(), "Backspace did nothing during a correction");
++    expect(u"你ㄉㄧ好", 3, std::nullopt, "Backspace during a correction did not take the last symbol");
++    type(buffer, u"ㄢˋ");
++    require(same_syllable(buffer.entries()[1], typed_anew(u"ㄉㄧㄢˋ")), "Backspace did not end the correction");
++    start(u"ㄅㄧㄤˋ");
++    for (int count = 0; count < 4; ++count) require(buffer.remove_last(), "Backspace stopped early");
++    expect(u"你好", 1, std::nullopt, "Backspace did not remove exactly the invalid reading");
++
++    // The caret may leave and come back.
++    start(u"ㄅㄧㄤˋ");
++    buffer.pre();
++    expect(u"你ㄅㄧㄤˋ好", 1, std::nullopt, "a reading away from the caret is selected");
++    type(buffer, u"ㄨㄛˇ");
++    require(buffer.entries().size() == 4 && buffer.entries()[2].is_invalid(), "typing before the invalid reading");
++    buffer.next();
++    type(buffer, u"ㄢˋ");
++    require(buffer.entries().size() == 4 && !buffer.has_uncomposed_reading() &&
++                buffer.entries()[2].to_bopomofo_string() == u"ㄅㄧㄢˋ",
++            "no correction after coming back");
++
++    // Other text has no place in a syllable: as before, it takes the place of
++    // a reading that does not exist.
++    start(u"ㄅㄧㄤˋ");
++    buffer.add_chosen_candidate(U'，');
++    expect(u"你，好", 2, std::nullopt, "punctuation did not replace the invalid reading");
++    // As does English typed with Shift.
++    start(u"ㄅㄧㄤˋ");
++    require(buffer.discard_current_reading(), "the invalid reading was not discarded");
++    expect(u"你好", 1, std::nullopt, "discarding the invalid reading changed something else");
++}
++
+ void candidate_target_span_test() {
+     tsf::CompositionBuffer buffer;
+     buffer.add_chosen_candidate(U'𠀀'); // Two UTF-16 code units before the target.
+@@ -697,6 +889,9 @@ int main() {
+         backend_lost_buffer_test();
+         discard_reading_test();
+         uncomposed_reading_test();
++        correct_invalid_reading_test();
++        correct_every_reading_test();
++        invalid_reading_edit_test();
+         candidate_target_span_test();
+         single_reading_candidate_test();
+         multi_reading_candidate_test();
 diff --git a/frontend/tests/key_router_tests.cpp b/frontend/tests/key_router_tests.cpp
 index 1bd6057..97a900e 100644
 --- a/frontend/tests/key_router_tests.cpp
@@ -1955,10 +2313,10 @@ index 0000000..8d8e0e7
 +}
 diff --git a/frontend/tests/suggestion_tests.cpp b/frontend/tests/suggestion_tests.cpp
 new file mode 100644
-index 0000000..d021fd6
+index 0000000..ccbf98a
 --- /dev/null
 +++ b/frontend/tests/suggestion_tests.cpp
-@@ -0,0 +1,1507 @@
+@@ -0,0 +1,1692 @@
 +// Suggestions for mistyped syllables, step by step: when a finished conversion
 +// is checked, which answers count, how the hint appears and disappears, and
 +// what Tab does. Every step runs against documents that grant edits at once,
@@ -2036,6 +2394,8 @@ index 0000000..d021fd6
 +    explicit Host(Grant grant) : grant_(grant) {}
 +
 +    std::optional<std::u16string> composition;
++    // The part of it that is selected, as a reading that does not exist.
++    std::optional<std::pair<std::size_t, std::size_t>> selection;
 +    std::u16string text;
 +    std::vector<tsf::CommitSample> samples;
 +    // Everything asked of the document, hints excluded.
@@ -2081,6 +2441,7 @@ index 0000000..d021fd6
 +        log.back() += " caret " + std::to_string(rendering.caret);
 +        require(!hint || rendering.text == hint->over, "the text changed under a visible hint");
 +        composition = rendering.text;
++        selection = rendering.selection;
 +    }
 +    void commit(DocumentId target, std::uint64_t epoch) override {
 +        note("commit", target, epoch, composition.value_or(u""));
@@ -2627,7 +2988,7 @@ index 0000000..d021fd6
 +        {"too long", suggestion(1, u"ㄇㄟˊ", U"我沒有錢嗎")},
 +        {"index outside", suggestion(4, u"ㄇㄟˊ", U"我沒有錢")},
 +        {"empty", Suggestion{}},
-+        {"the same reading", suggestion(1, u"ㄇㄟˋ", U"我媚友錢")},
++        {"the same reading and character", suggestion(1, u"ㄇㄟˋ", U"我妹有錢")},
 +        {"an unknown reading", suggestion(1, u"ㄇㄜˊ", U"我沒有錢")},
 +        {"an unfinished reading", suggestion(1, u"ㄇㄟ", U"我沒有錢")},
 +        {"symbols in the wrong order", suggestion(1, u"ㄟㄇˊ", U"我沒有錢")},
@@ -3024,6 +3385,150 @@ index 0000000..d021fd6
 +    });
 +}
 +
++// ---- readings that do not exist ---------------------------------------------------
++
++// The sentence with a reading that does not exist in it, corrected in place:
++// what follows is the same as if it had been typed at once.
++void checks_corrected_readings() {
++    using Span = std::pair<std::size_t, std::size_t>;
++    struct Correction {
++        std::u16string_view invalid;
++        std::u16string_view keys;
++        // Shown before the tone.
++        std::u16string_view corrected;
++    };
++    const Correction corrections[] = {
++        {u"ㄑㄨㄢˊ", u"ㄧˊ", u"ㄑㄧㄢ"},       // the wrong symbol alone
++        {u"ㄑㄧㄡ˙", u"ㄢˊ", u"ㄑㄧㄢ"},       // and the tone
++        {u"ㄑㄨㄢˊ", u"ㄑㄧㄢˊ", u"ㄑㄧㄢ"},  // everything again
++    };
++    for_each_grant([&](Grant grant) {
++        for (const auto& [invalid, keys, corrected] : corrections) {
++            for (const bool last : {true, false}) {
++                Desk desk(grant);
++                const auto name = utf8(invalid) + " + " + utf8(keys) + (last ? " at the end" : " in the middle");
++                desk.type(u"ㄨㄛˇㄇㄟˋㄧㄡˇ");
++                if (!last) {
++                    desk.type(u"ㄉㄜ˙");
++                    desk.ime->move_caret(document, false);
++                }
++                desk.convert();
++                const auto checked = desk.checker.checks.size();
++                desk.type(invalid);
++                desk.convert();
++                const std::u16string rest = last ? u"" : u"的";
++                require_text(*desk.host.composition, u"我妹友" + std::u16string(invalid) + rest, name + ": typed");
++                require(desk.host.selection == Span(3, invalid.size()), name + ": the invalid reading is not selected");
++
++                // Neither Enter nor the arrows do anything about it.
++                desk.ime->enter(document);
++                desk.ime->move_caret(document, false);
++                desk.host.grant();
++                require(!desk.host.selection, name + ": selected away from the caret");
++                desk.ime->move_caret(document, true);
++                desk.host.grant();
++                require(desk.host.text.empty() && desk.host.selection == Span(3, invalid.size()),
++                        name + ": the invalid reading was left or committed");
++                desk.require_no_offer(name);
++
++                desk.type(keys.substr(0, keys.size() - 1));
++                desk.convert();
++                require_text(*desk.host.composition, u"我妹友" + std::u16string(corrected) + rest, name + ": corrected");
++                require(!desk.host.selection, name + ": still selected after the correction");
++                require(desk.checker.checks.size() == checked, name + ": checked before the tone");
++                desk.type(keys.substr(keys.size() - 1));
++                desk.convert();
++                require_text(*desk.host.composition, u"我妹友錢" + rest, name + ": converted");
++                require(desk.checker.checks.size() == checked + 1, name + ": not checked once");
++                require(desk.checker.checks.back().entries[3] == SuggestionEntry{false, U'錢', u"ㄑㄧㄢˊ"},
++                        name + ": checked as something else");
++
++                desk.suggest(suggestion(1, u"ㄇㄟˊ", last ? U"我沒有錢" : U"我沒有錢的"));
++                require(desk.host.hint.has_value(), name + ": no hint");
++                desk.take();
++                require_text(desk.shown(), u"我沒有錢" + rest, name + ", then Tab");
++                desk.take();
++                require_text(desk.shown(), u"我妹友錢" + rest, name + ", then Tab twice");
++                desk.convert();
++                desk.ime->enter(document);
++                desk.host.grant();
++                require_text(desk.host.text, u"我妹友錢" + rest, name + ", then Enter");
++            }
++        }
++    });
++}
++
++// An invalid reading ends the hint, and correcting it brings back neither the
++// hint nor what Tab would have taken back.
++void invalid_readings_end_the_hint() {
++    for_each_grant([](Grant grant) {
++        for (const bool taken : {false, true}) {
++            Desk desk(grant);
++            desk.offer();
++            if (taken) desk.take();
++            desk.type(u"ㄅㄧㄤˋ");
++            desk.host.grant();
++            desk.require_no_offer("an invalid reading");
++            desk.type(u"ㄢˋ");
++            desk.host.grant();
++            desk.require_no_offer("the corrected reading");
++            desk.convert();
++            // A decision about another syllable still stands.
++            require(desk.checker.checks.back().entries.size() == 5 &&
++                        desk.checker.checks.back().entries[1].fixed == taken,
++                    "correcting a reading changed another syllable");
++        }
++    });
++}
++
++// The rest of the sentence is converted while the reading is corrected: a
++// result that was on its way lands on the syllables it was made for.
++void converts_around_corrected_readings() {
++    for_each_grant([](Grant grant) {
++        Desk desk(grant);
++        desk.type(u"ㄨㄛˇㄇㄟˋㄧㄡˇ");
++        desk.host.grant();
++        desk.type(u"ㄑㄨㄢˊ");
++        desk.host.grant();
++        require(!desk.model.requests.empty(), "nothing was sent before the invalid reading");
++        const auto sent = desk.model.requests.size();
++        desk.type(u"ㄧ");
++        desk.host.grant();
++        require(desk.model.requests.size() == sent, "an unfinished correction was sent");
++        desk.convert();
++        require_text(*desk.host.composition, u"我妹友ㄑㄧㄢ", "a result during the correction");
++        desk.type(u"ˊ");
++        desk.convert();
++        require_text(*desk.host.composition, u"我妹友錢", "the corrected sentence");
++    });
++}
++
++// What is no Bopomofo symbol has no place in the reading, and as in the
++// official input method it takes the reading's place.
++void other_text_replaces_invalid_readings() {
++    for_each_grant([](Grant grant) {
++        for (const bool english : {false, true}) {
++            Desk desk(grant);
++            desk.type(u"ㄨㄛˇㄅㄧㄤˋ");
++            if (english) desk.ime->discard_reading(document);
++            desk.ime->type_text(document, english ? u"a" : u"，");
++            desk.convert();
++            require_text(*desk.host.composition, english ? u"我a" : u"我，", "other text after an invalid reading");
++            require(!desk.host.selection, "other text is selected");
++        }
++        Desk desk(grant);
++        desk.type(u"ㄅㄧㄤˋ");
++        desk.host.grant();
++        desk.ime->escape(document);
++        desk.host.grant();
++        require(!desk.ime->active() && !desk.host.composition && desk.host.text.empty(), "Escape kept something");
++        desk.type(u"ㄅㄧㄤˋ");
++        for (int count = 0; count < 4; ++count) desk.ime->backspace(document);
++        desk.host.grant();
++        require(!desk.ime->active() && !desk.host.composition, "Backspace kept something");
++    });
++}
++
 +// ---- Tab -------------------------------------------------------------------------
 +
 +void tab_takes_the_suggestion() {
@@ -3070,6 +3575,39 @@ index 0000000..d021fd6
 +                    "the training sample does not have the corrected reading");
 +        }
 +    });
++}
++
++// Typed right, but converted to another character of the reading.
++void tab_changes_only_the_character() {
++    for_each_grant([](Grant grant) {
++        Desk desk(grant);
++        desk.mistype();
++        desk.suggest(suggestion(2, u"ㄧㄡˇ", U"我妹有錢"));
++        require(desk.host.hint.has_value(), "no hint for another character");
++        require_text(desk.host.hint->text, u"友錢 → 有錢　Tab", "the hint for another character");
++        desk.take();
++        require_text(desk.shown(), u"我妹有錢", "right after Tab");
++        const auto& entry = desk.entries()[2];
++        require(entry.to_bopomofo_string() == u"ㄧㄡˇ" && entry.chosen && !entry.was_manually_selected(),
++                "the entry does not hold the other character");
++        require(desk.checker.checks.back().entries[2] == SuggestionEntry{true, U'有', {}},
++                "the corrected entry is questioned again");
++        // Typing on converts again; the model would still want the old one.
++        desk.type(u"ㄇㄚ˙");
++        desk.convert();
++        require_text(desk.shown().substr(0, 4), u"我妹有錢", "typing on after Tab");
++        desk.ime->enter(document);
++        desk.convert();
++        require_text(desk.host.text.substr(0, 4), u"我妹有錢", "the committed sentence");
++    });
++    Desk desk;
++    desk.mistype();
++    desk.suggest(suggestion(2, u"ㄧㄡˇ", U"我妹有錢"));
++    desk.take();
++    desk.take();
++    require_text(desk.shown(), u"我妹友錢", "taken back");
++    require(desk.checker.checks.back().entries[2] == SuggestionEntry{true, U'友', {}},
++            "what was taken back is questioned again");
 +}
 +
 +void late_conversions_do_not_undo_tab() {
@@ -3444,7 +3982,12 @@ index 0000000..d021fd6
 +        {"Tab waits until the hint is on screen", tab_waits_until_the_hint_is_on_screen},
 +        {"hides the hint", hides_the_hint},
 +        {"keeps the hint when nothing changed", keeps_the_hint_when_nothing_changed},
++        {"checks corrected readings", checks_corrected_readings},
++        {"invalid readings end the hint", invalid_readings_end_the_hint},
++        {"converts around corrected readings", converts_around_corrected_readings},
++        {"other text replaces invalid readings", other_text_replaces_invalid_readings},
 +        {"Tab takes the suggestion", tab_takes_the_suggestion},
++        {"Tab changes only the character", tab_changes_only_the_character},
 +        {"late conversions do not undo Tab", late_conversions_do_not_undo_tab},
 +        {"Tab does what the hint says", tab_does_what_the_hint_says},
 +        {"Tab takes it back once", tab_takes_it_back_once},
@@ -3468,10 +4011,10 @@ index 0000000..d021fd6
 +}
 diff --git a/frontend/tests/text_service_tests.cpp b/frontend/tests/text_service_tests.cpp
 new file mode 100644
-index 0000000..c2a70c4
+index 0000000..7567d5f
 --- /dev/null
 +++ b/frontend/tests/text_service_tests.cpp
-@@ -0,0 +1,929 @@
+@@ -0,0 +1,1035 @@
 +// The real text service in a document of the real Text Services Framework:
 +// how it shows the hint of a suggestion, when the hint goes, and what the keys
 +// do. The conversions and, unless a running companion is named on the command
@@ -3573,7 +4116,8 @@ index 0000000..c2a70c4
 +    IAsyncOperation<bool> predict(std::u16string, std::vector<tsf::BopomofoPos>& padding) override {
 +        while (conversions.hold && !aborted_) co_await winrt::resume_after(2ms);
 +        static const std::map<std::u16string, char32_t> preferred{
-+            {u"ㄨㄛˇ", U'我'}, {u"ㄇㄟˋ", U'妹'}, {u"ㄇㄟˊ", U'沒'}, {u"ㄧㄡˇ", U'有'}, {u"ㄑㄧㄢˊ", U'錢'}};
++            {u"ㄨㄛˇ", U'我'}, {u"ㄇㄟˋ", U'妹'}, {u"ㄇㄟˊ", U'沒'}, {u"ㄧㄡˇ", U'有'}, {u"ㄑㄧㄢˊ", U'錢'},
++            {u"ㄅㄧㄢˋ", U'變'}, {u"ㄅㄢˋ", U'半'}, {u"ㄅㄟ ", U'杯'}};
 +        for (auto& entry : padding) {
 +            entry.predicted = true;
 +            if (entry.chosen) continue;
@@ -3891,6 +4435,29 @@ index 0000000..c2a70c4
 +        });
 +        return text;
 +    }
++    // Start and length of what is selected, or of the caret.
++    std::pair<LONG, LONG> selection() {
++        std::pair<LONG, LONG> found{-1, -1};
++        edit([&](TfEditCookie cookie) {
++            TF_SELECTION selection{};
++            ULONG count = 0;
++            check(context->GetSelection(cookie, TF_DEFAULT_SELECTION, 1, &selection, &count), "GetSelection");
++            winrt::com_ptr<ITfRange> selected;
++            selected.attach(selection.range);
++            require(count == 1 && selected, "nothing is selected");
++            const auto length = [&](ITfRange* range) {
++                wchar_t characters[64];
++                ULONG copied = 0;
++                check(range->GetText(cookie, 0, characters, 64, &copied), "GetText");
++                return static_cast<LONG>(copied);
++            };
++            winrt::com_ptr<ITfRange> before;
++            check(context->GetStart(cookie, before.put()), "GetStart");
++            check(before->ShiftEndToRange(cookie, selected.get(), TF_ANCHOR_START), "ShiftEndToRange");
++            found = {length(before.get()), length(selected.get())};
++        });
++        return found;
++    }
 +    void insert(std::wstring_view inserted) {
 +        edit([&](TfEditCookie cookie) {
 +            winrt::com_ptr<ITfRange> range;
@@ -3986,6 +4553,13 @@ index 0000000..c2a70c4
 +    void require_text(std::u16string_view expected, const std::string& when) {
 +        if (pump_until([&] { return document->text() == expected; }, 3s)) return;
 +        throw std::runtime_error(when + ": \"" + utf8(document->text()) + "\" instead of \"" + utf8(expected) + "\"");
++    }
++    void require_selection(LONG start, LONG length, const std::string& when) {
++        const std::pair expected{start, length};
++        if (pump_until([&] { return document->selection() == expected; }, 3s)) return;
++        const auto actual = document->selection();
++        throw std::runtime_error(when + ": " + std::to_string(actual.second) + " selected at " +
++                                 std::to_string(actual.first));
 +    }
 +    void mistype() {
 +        type_keys();
@@ -4097,6 +4671,80 @@ index 0000000..c2a70c4
 +    require(desk.key(VK_LEFT), "Left was not eaten");
 +    require_hidden(companion, "Left");
 +    desk.require_no_effect_of_tab("after Left");
++    desk.escape();
++}
++
++// The keys of a reading that does not exist, and of its correction.
++void corrects_invalid_readings() {
++    Desk desk;
++    const auto type = [&](std::initializer_list<WPARAM> keys) {
++        for (const auto key : keys) require(desk.key(key), "a Bopomofo key was not eaten");
++    };
++    const auto mistype = [&] {
++        type({'J', 'I', '3', '1', 'U', VK_OEM_1, '4'});
++        desk.require_text(u"今天我ㄅㄧㄤˋ", "a reading that does not exist");
++        desk.require_selection(3, 4, "a reading that does not exist");
++    };
++    mistype();
++    require(desk.key(VK_RETURN), "Enter was not eaten");
++    pump_for(50ms);
++    desk.require_text(u"今天我ㄅㄧㄤˋ", "Enter with an invalid reading");
++    type({'0'});
++    desk.require_text(u"今天我ㄅㄧㄢ", "the wrong symbol again");
++    desk.require_selection(6, 0, "the caret after the correction");
++    type({'4'});
++    desk.require_text(u"今天我變", "the corrected reading");
++    desk.require_selection(4, 0, "the caret after the conversion");
++    desk.escape();
++
++    // Another tone alone, the first one among them.
++    type({'1', 'O', '6'});
++    desk.require_text(u"今天ㄅㄟˊ", "an invalid tone");
++    desk.require_selection(2, 3, "an invalid tone");
++    type({VK_SPACE});
++    desk.require_text(u"今天杯", "the first tone instead");
++    type({VK_SPACE});
++    desk.require_text(u"今天杯 ", "a space after the syllable");
++    desk.escape();
++
++    // Everything again, with fewer symbols than before.
++    mistype();
++    type({'1', '0', '4'});
++    desk.require_text(u"今天我半", "the whole syllable again");
++    desk.escape();
++
++    mistype();
++    require(desk.key(VK_BACK), "Backspace was not eaten");
++    desk.require_text(u"今天我ㄅㄧㄤ", "after Backspace");
++    desk.require_selection(6, 0, "after Backspace");
++    type({'0', '4'});
++    desk.require_text(u"今天我變", "the correction after Backspace");
++    desk.escape();
++
++    mistype();
++    require(desk.key(VK_LEFT), "Left was not eaten");
++    desk.require_selection(3, 0, "after Left");
++    require(desk.key(VK_RIGHT), "Right was not eaten");
++    desk.require_selection(3, 4, "after Right");
++    require(desk.key('0'), "a Bopomofo key was not eaten");
++    desk.require_text(u"今天我ㄅㄧㄢ", "the correction after coming back");
++    desk.escape();
++
++    // A Shift that switches to English drops the reading, one that does not
++    // switch leaves it as it is.
++    require(llavon::typo::set_left_shift_keeps_mode(true), "the setting was not saved");
++    mistype();
++    require(!desk.tap_shift(left_shift_code), "a tap of the left Shift was taken");
++    pump_for(50ms);
++    desk.require_text(u"今天我ㄅㄧㄤˋ", "after the left Shift");
++    type({'0', '4'});
++    desk.require_text(u"今天我變", "the correction after the left Shift");
++    desk.escape();
++    mistype();
++    require(desk.tap_shift(right_shift_code), "a tap of the right Shift was not taken");
++    desk.require_text(u"今天我", "after the right Shift");
++    require(desk.tap_shift(right_shift_code), "the second tap of the right Shift was not taken");
++    require(pump_until([&] { return desk.chinese(); }), "the right Shift did not switch back");
 +    desk.escape();
 +}
 +
@@ -4365,6 +5013,7 @@ index 0000000..c2a70c4
 +        {"shows the hint and takes it", shows_the_hint_and_takes_it},
 +        {"switches with either Shift", switches_with_either_shift},
 +        {"leaves other keys alone", leaves_other_keys_alone},
++        {"corrects invalid readings", corrects_invalid_readings},
 +        {"needs a place on the screen", needs_a_place_on_the_screen},
 +        {"hides the hint with the focus", hides_the_hint_with_the_focus},
 +        {"ends with the composition", ends_with_the_composition},
@@ -4402,7 +5051,7 @@ index 0000000..c2a70c4
 +    return failed == 0 ? 0 : 1;
 +}
 diff --git a/frontend/tests/typing_timing_tests.cpp b/frontend/tests/typing_timing_tests.cpp
-index 3257ed1..13ae84b 100644
+index 3257ed1..8ecf0c2 100644
 --- a/frontend/tests/typing_timing_tests.cpp
 +++ b/frontend/tests/typing_timing_tests.cpp
 @@ -9,6 +9,14 @@
@@ -4480,19 +5129,20 @@ index 3257ed1..13ae84b 100644
  };
  
  // ---- the document ----------------------------------------------------------
-@@ -300,6 +337,11 @@ struct Stats {
+@@ -300,6 +337,12 @@ struct Stats {
      std::size_t held_back = 0;
      std::size_t sealed_backspaces = 0;  // taken and applied in order
      std::size_t app_backspaces = 0;
 +    std::size_t checks = 0;
 +    std::size_t hints = 0;
 +    std::size_t taken = 0;
++    std::size_t taken_same = 0;  // only another character
 +    std::size_t taken_back = 0;
 +    std::size_t idle_tabs = 0;
  };
  
  class Host final : public tsf::CompositionHost {
-@@ -321,9 +363,21 @@ class Host final : public tsf::CompositionHost {
+@@ -321,9 +364,21 @@ class Host final : public tsf::CompositionHost {
  public:
      Host(Scheduler& clock, Rng& rng, const Profile& profile) : clock_(clock), rng_(rng), profile_(profile) {}
  
@@ -4514,7 +5164,7 @@ index 3257ed1..13ae84b 100644
      Stats stats;
  
      // Key handling and edit sessions run synchronously on the UI thread.
-@@ -380,6 +434,8 @@ public:
+@@ -380,6 +435,8 @@ public:
          auto& target = edited(document, "rendered");
          require(rendering.caret <= rendering.text.size(), "caret outside the composition");
          require(!target.composition || target.composition_epoch == epoch, "rendered over another composition");
@@ -4523,7 +5173,7 @@ index 3257ed1..13ae84b 100644
          // Either the state the render was queued for, or, for a render made
          // inside an edit, the state now.
          auto matched = current_expectation_;
-@@ -401,12 +457,14 @@ public:
+@@ -401,12 +458,14 @@ public:
  
      void commit(DocumentId document, std::uint64_t epoch) override {
          auto& target = shown(document, epoch, "committed");
@@ -4538,7 +5188,7 @@ index 3257ed1..13ae84b 100644
          if (!target.composition) return;
          require(target.composition_epoch == epoch, "discarded another composition");
          end_composition(target);
-@@ -414,6 +472,7 @@ public:
+@@ -414,6 +473,7 @@ public:
  
      void seal(DocumentId document, std::uint64_t epoch) override {
          auto& target = shown(document, epoch, "sealed");
@@ -4546,7 +5196,7 @@ index 3257ed1..13ae84b 100644
          target.sealed[epoch] = {target.text.size(), target.composition->size()};
          target.text += *target.composition;
          end_composition(target);
-@@ -470,9 +529,34 @@ public:
+@@ -470,9 +530,34 @@ public:
  
      void record_commit(DocumentId document, std::uint64_t, tsf::CommitSample sample) override {
          edited(document, "commit recorded");
@@ -4582,7 +5232,7 @@ index 3257ed1..13ae84b 100644
      // ---- the application
  
      // Backspace the IME left to the application, which acts on it at once.
-@@ -560,6 +644,10 @@ private:
+@@ -560,6 +645,10 @@ private:
          target.composition_epoch.reset();
      }
  
@@ -4593,7 +5243,7 @@ index 3257ed1..13ae84b 100644
      static void require_outside_sealed(const Document& target, const std::string& message) {
          for (const auto& [_, range] : target.sealed) {
              require(range.start + range.length < target.text.size(), message);
-@@ -758,6 +846,77 @@ private:
+@@ -758,6 +847,80 @@ private:
      std::uint64_t generation_ = 0;
  };
  
@@ -4641,10 +5291,13 @@ index 3257ed1..13ae84b 100644
 +        if (!rng_.chance(profile_.suggested)) return std::nullopt;
 +        auto tokens = tokens_of(content);
 +        const auto index = static_cast<std::size_t>(rng_.index(tokens.size()));
-+        const auto& reading = words_[rng_.index(words_.size())];
-+        const auto& characters = *tsf::HanziMapEngine::instance().lookup_all(reading);
++        // Often only another character of the reading that was typed.
++        const auto* typed = tsf::HanziMapEngine::instance().lookup_all(content[index].to_bopomofo_string());
++        const bool same = typed && !typed->empty() && rng_.chance(0.3);
++        const auto reading = same ? content[index].to_bopomofo_string() : words_[rng_.index(words_.size())];
++        const auto& characters = same ? *typed : *tsf::HanziMapEngine::instance().lookup_all(reading);
 +        const auto character = characters[rng_.index(characters.size())];
-+        // Also for fixed entries and for the reading that was typed: the
++        // Also for fixed entries and for what is there already: the
 +        // controller has to turn those down.
 +        tokens[index] = {.reading = reading, .fixed = character};
 +        tsf::Suggestion suggestion{.index = static_cast<std::uint32_t>(index), .reading = reading, .character = character};
@@ -4671,7 +5324,7 @@ index 3257ed1..13ae84b 100644
  // ---- the typist --------------------------------------------------------------
  
  struct FinishedComposition {
-@@ -787,11 +946,39 @@ public:
+@@ -787,11 +950,39 @@ public:
          step.act();
      }
  
@@ -4711,7 +5364,7 @@ index 3257ed1..13ae84b 100644
  
      Time key_interval() {
          if (rng_.chance(profile_.burst)) return rng_.between(profile_.burst_low, profile_.burst_high);
-@@ -802,17 +989,104 @@ private:
+@@ -802,17 +993,105 @@ private:
      // Mirrors TextService: a key in another document first seals the
      // composition still open elsewhere.
      void in_document(DocumentId document) {
@@ -4797,8 +5450,9 @@ index 3257ed1..13ae84b 100644
 +                    "the hint said \"" + utf8(hint->text) + "\" but \"" + utf8(old_text) + "\" becomes \"" +
 +                        utf8(new_text) + "\"");
 +            require(to.chosen && !to.manually_selected && !from.suggestion_decided &&
-+                        from.to_bopomofo_string() != to.to_bopomofo_string(),
-+                    "Tab did not correct the reading");
++                        (from.to_bopomofo_string() != to.to_bopomofo_string() || from.current32() != to.current32()),
++                    "Tab corrected neither the reading nor the character");
++            if (from.to_bopomofo_string() == to.to_bopomofo_string()) ++host_.stats.taken_same;
 +            taken_ = Taken{document, index, from, token ? std::optional(*token) : std::nullopt};
 +            if (token) *token = {.reading = to.to_bopomofo_string(), .fixed = to.current32()};
 +            ++host_.stats.taken;
@@ -4817,7 +5471,7 @@ index 3257ed1..13ae84b 100644
      void finish(DocumentId document) {
          finished.push_back({document, std::move(tokens_)});
          tokens_.clear();
-@@ -832,9 +1106,11 @@ private:
+@@ -832,9 +1111,11 @@ private:
                  const char16_t mark = rng_.chance(0.5) ? u'，' : u'。';
                  steps_.push_back({key_interval(), [this, document, mark] {
                      in_document(document);
@@ -4829,7 +5483,7 @@ index 3257ed1..13ae84b 100644
                  continue;
              }
              const auto& word = words_[rng_.index(words_.size())];
-@@ -845,17 +1121,23 @@ private:
+@@ -845,17 +1126,23 @@ private:
                  } else {
                      key(document, words_[rng_.index(words_.size())].front());
                  }
@@ -4856,7 +5510,7 @@ index 3257ed1..13ae84b 100644
                  }
              }
              if (rng_.chance(profile_.pick)) {
-@@ -873,9 +1155,10 @@ private:
+@@ -873,9 +1160,10 @@ private:
                  if (profile_.documents > 1 && planned_ < profile_.compositions && rng_.chance(0.6)) {
                      // Sealed by the first key typed in the other document.
                      switch_next_ = true;
@@ -4869,7 +5523,7 @@ index 3257ed1..13ae84b 100644
                  }
                  finish(document);
              }});
-@@ -884,9 +1167,11 @@ private:
+@@ -884,9 +1172,11 @@ private:
  
          const auto delay = rng_.chance(profile_.quick_enter) ? rng_.between(ms(5), ms(30)) : key_interval();
          steps_.push_back({delay, [this, document] {
@@ -4881,7 +5535,7 @@ index 3257ed1..13ae84b 100644
          if (rng_.chance(profile_.erase_after_enter)) {
              const auto erased = rng_.chance(0.15) ? rng_.between(count, count + 4) : rng_.between(1, 2);
              for (Time index = 0; index < erased; ++index) {
-@@ -918,9 +1203,12 @@ private:
+@@ -918,9 +1208,12 @@ private:
          const auto shown = target.get_candidates();
          // This stress test chooses a second character; a full reading is a UI string.
          if (shown.size() < 2) return;
@@ -4894,7 +5548,7 @@ index 3257ed1..13ae84b 100644
              if (select) {
                  controller_.select_candidate(entry, 1);
                  controller_.candidate_finalized(document);
-@@ -940,6 +1228,8 @@ private:
+@@ -940,6 +1233,8 @@ private:
      int planned_ = 0;
      DocumentId document_ = 1;
      bool switch_next_ = false;
@@ -4903,7 +5557,7 @@ index 3257ed1..13ae84b 100644
  };
  
  // ---- verification ------------------------------------------------------------
-@@ -951,6 +1241,7 @@ void verify(const Profile& profile, std::uint64_t seed, const Host& host, const
+@@ -951,6 +1246,7 @@ void verify(const Profile& profile, std::uint64_t seed, const Host& host, const
      require(controller.sealed_count() == 0, where + "sealed text was never finished");
      require(controller.outstanding_conversions() == 0, where + "a conversion never returned");
      require(!host.any_edits_pending(), where + "edits were left queued");
@@ -4911,7 +5565,7 @@ index 3257ed1..13ae84b 100644
  
      // Backspaces after Enter act on the finished conversion, as if Enter had
      // waited for it.
-@@ -973,7 +1264,7 @@ void verify(const Profile& profile, std::uint64_t seed, const Host& host, const
+@@ -973,7 +1269,7 @@ void verify(const Profile& profile, std::uint64_t seed, const Host& host, const
          sequence.resize(sequence.size() - erased);
          text.resize(text.size() - erased);
          owner.resize(owner.size() - erased);
@@ -4920,7 +5574,7 @@ index 3257ed1..13ae84b 100644
      }
      // A composition the user erased into may have been recorded before the
      // erasure; one left whole must be.
-@@ -1044,6 +1335,9 @@ void report(const char* name, const Stats& stats, std::size_t runs) {
+@@ -1044,6 +1340,9 @@ void report(const char* name, const Stats& stats, std::size_t runs) {
                  percentile(stats.conversion, 0.99) / 1000, percentile(stats.conversion, 1.0) / 1000,
                  percentile(stats.sealing, 0.5) / 1000, percentile(stats.sealing, 1.0) / 1000,
                  stats.deferred_edits, stats.stalls, stats.sealed_backspaces, stats.app_backspaces);
@@ -4930,7 +5584,7 @@ index 3257ed1..13ae84b 100644
  }
  
  void simulate(const Profile& profile, std::uint64_t first_seed, int runs) {
-@@ -1054,11 +1348,14 @@ void simulate(const Profile& profile, std::uint64_t first_seed, int runs) {
+@@ -1054,11 +1353,14 @@ void simulate(const Profile& profile, std::uint64_t first_seed, int runs) {
          Rng rng(seed);
          SimulatedClock clock;
          Host host(clock, rng, profile);
@@ -4945,7 +5599,7 @@ index 3257ed1..13ae84b 100644
          Typist typist(profile, rng, controller, host, words);
          bool alive = true;
          typist.on_composition_finished = [&] {
-@@ -1075,6 +1372,7 @@ void simulate(const Profile& profile, std::uint64_t first_seed, int runs) {
+@@ -1075,6 +1377,7 @@ void simulate(const Profile& profile, std::uint64_t first_seed, int runs) {
                  next();
              });
          };
@@ -4953,13 +5607,14 @@ index 3257ed1..13ae84b 100644
          try {
              next();
              clock.run();
-@@ -1089,9 +1387,20 @@ void simulate(const Profile& profile, std::uint64_t first_seed, int runs) {
+@@ -1089,9 +1392,22 @@ void simulate(const Profile& profile, std::uint64_t first_seed, int runs) {
          total.stalls += host.stats.stalls;
          total.sealed_backspaces += host.stats.sealed_backspaces;
          total.app_backspaces += host.stats.app_backspaces;
 +        total.checks += host.stats.checks;
 +        total.hints += host.stats.hints;
 +        total.taken += host.stats.taken;
++        total.taken_same += host.stats.taken_same;
 +        total.taken_back += host.stats.taken_back;
 +        total.idle_tabs += host.stats.idle_tabs;
      }
@@ -4968,13 +5623,14 @@ index 3257ed1..13ae84b 100644
 +    if (profile.suggestions) {
 +        // Otherwise the invariants were checked against nothing.
 +        const auto enough = static_cast<std::size_t>(runs) / 10;
-+        require(total.hints > enough && total.taken > enough && total.taken_back > enough && total.idle_tabs > enough,
++        require(total.hints > enough && total.taken > enough && total.taken_same > enough &&
++                    total.taken_back > enough && total.idle_tabs > enough,
 +                std::string(profile.name) + ": hardly any suggestions");
 +    }
      if (!profile.kill_after && profile.stall == 0.0) {
          // Bounded by the request ahead of it, its own service time, and the
          // requests of compositions sealed just before.
-@@ -1386,7 +1695,7 @@ private:
+@@ -1386,7 +1702,7 @@ private:
      Time high_;
  };
  
@@ -4983,7 +5639,7 @@ index 3257ed1..13ae84b 100644
      Profile profile{.name = immediate ? "real worker, immediate candidates" : "real worker, readings",
                      .immediate_conversion = immediate,
                      .documents = 2,
-@@ -1398,10 +1707,12 @@ void threaded(std::uint64_t seed, bool immediate) {
+@@ -1398,10 +1714,12 @@ void threaded(std::uint64_t seed, bool immediate) {
                      .quick_enter = 0.8,
                      .erase_after_enter = 0.6,
                      .cut = 0.2,
@@ -4997,7 +5653,7 @@ index 3257ed1..13ae84b 100644
      CompositionController controller(host);
      host.controller = &controller;
      controller.set_immediate_conversion(immediate);
-@@ -1410,11 +1721,13 @@ void threaded(std::uint64_t seed, bool immediate) {
+@@ -1410,11 +1728,13 @@ void threaded(std::uint64_t seed, bool immediate) {
          [&clock](tsf::EngineWorker::UiTask task) { clock.post(0, std::move(task)); },
          {.prediction = [&controller](ConversionResult result) { controller.on_conversion(std::move(result)); }});
      controller.set_backend(&worker);
@@ -5011,7 +5667,7 @@ index 3257ed1..13ae84b 100644
      }
      clock.run_until(clock.now() + ms(5000), [&] {
          return !controller.active() && controller.sealed_count() == 0 && controller.outstanding_conversions() == 0 &&
-@@ -1426,7 +1739,9 @@ void threaded(std::uint64_t seed, bool immediate) {
+@@ -1426,7 +1746,9 @@ void threaded(std::uint64_t seed, bool immediate) {
  
  }  // namespace
  
@@ -5022,7 +5678,7 @@ index 3257ed1..13ae84b 100644
      try {
          winrt::init_apartment(winrt::apartment_type::multi_threaded);
          std::printf("fast typist timing:\n");
-@@ -1448,13 +1763,21 @@ int main() {
+@@ -1448,13 +1770,21 @@ int main() {
              std::printf("%s:\n", mode_name(immediate));
              enter_then_backspace(immediate);
              candidate_lists(immediate);

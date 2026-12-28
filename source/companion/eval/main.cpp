@@ -1,5 +1,5 @@
 // Runs the engine over a file of cases, one JSON object per line.
-//   llavon-typo-eval --model FILE --tables DIR --libraries DIR [--cpu] [--threads N] [--cache DIR]
+//   llavon-typo-eval --model FILE --tables DIR --libraries DIR [--cpu] [--threads N] [--same N] [--cache DIR]
 //     --in FILE --out FILE
 // In:  {"id": any, "context": "", "readings": ["ㄨㄛˇ", "ㄐㄧㄣ", "=", ...], "shown": null | "text", "convert": bool}
 //   The first tone is unmarked, "=" is a fixed entry with the character in
@@ -86,6 +86,7 @@ const char* kind_name(Similarity kind) {
         case Similarity::Sound: return "phon";
         case Similarity::Key: return "key";
         case Similarity::Slip: return "slip";
+        case Similarity::Same: return "same";
     }
     return "";
 }
@@ -166,6 +167,10 @@ std::optional<Arguments> parse_arguments(const std::vector<std::wstring>& values
             result.engine.cpu_threads = std::stoi(values[++index]);
             continue;
         }
+        if (values[index] == L"--same" && index + 1 < values.size()) {
+            result.engine.same = std::stoi(values[++index]);
+            continue;
+        }
         if (values[index] == L"--cpu") {
             result.engine.cpu_only = true;
             continue;
@@ -191,7 +196,7 @@ std::optional<Arguments> parse_arguments(const std::vector<std::wstring>& values
 int run(const std::vector<std::wstring>& values) {
     const auto arguments = parse_arguments(values);
     if (!arguments) {
-        note("usage: llavon-typo-eval --model FILE --tables DIR --libraries DIR [--cpu] [--threads N] [--cache DIR] --in FILE "
+        note("usage: llavon-typo-eval --model FILE --tables DIR --libraries DIR [--cpu] [--threads N] [--same N] [--cache DIR] --in FILE "
              "--out FILE\n");
         return 2;
     }
